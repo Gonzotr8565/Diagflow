@@ -8,7 +8,7 @@ async function run({ vin = '5UXWX7C50BA123456', result, fail, confirm = true, ca
   let vehicle = { year: '2011', make: 'Old make', model: 'Old model', roNumber: '123', mileage: '45000' };
   let message = '', calls = 0, requestedUrl, busy, applied = false;
   const ref = { current: null };
-  const context = { URL, AbortController, setTimeout, clearTimeout, vehicleInfo: vehicle,
+  const context = { URL, AbortController, setTimeout, clearTimeout, vehicleInfo: vehicle, vinPhotoBusy: false,
     document: { getElementById: () => ({ value: vin }) }, vinLookupRequest: ref,
     setVinLookupBusy: value => { busy = value; }, setVinLookupMessage: value => { message = value; },
     setShowVinScanner: () => {}, window: { confirm: () => confirm },
