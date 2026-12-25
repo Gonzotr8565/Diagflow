@@ -108,7 +108,10 @@
     </script>
     
     <script type="text/babel">
-        const { useState, useEffect, useCallback } = React;
+        const { useState, useEffect, useCallback, useRef } = React;
+
+        const localDateString = () => new Date().toLocaleDateString('en-CA');
+        const RESUME_DEBOUNCE_MS = 400;
 
         // Supabase Configuration
         const SUPABASE_URL = 'https://qafmmnwjgzlssogsipua.supabase.co';
@@ -280,7 +283,8 @@
         // Main Task Manager Component
         function TaskManager({ user, onLogout }) {
             const [tasks, setTasks] = useState([]);
-            const [selectedDate, setSelectedDate] = useState(new Date().toLocaleDateString('en-CA'));
+            const [todayStr, setTodayStr] = useState(localDateString);
+            const [selectedDate, setSelectedDate] = useState(localDateString);
             const [showAddModal, setShowAddModal] = useState(false);
             const [showActionModal, setShowActionModal] = useState(false);
             const [showForwardModal, setShowForwardModal] = useState(false);
@@ -295,6 +299,14 @@
             const [calMonth, setCalMonth] = useState(new Date());
             const [notificationPermission, setNotificationPermission] = useState('default');
             const [syncStatus, setSyncStatus] = useState('synced');
+            const [syncError, setSyncError] = useState('');
+            const tasksRef = useRef([]);
+            const selectedDateRef = useRef(selectedDate);
+            const todayStrRef = useRef(todayStr);
+            const channelRef = useRef(null);
+            const resumeTimerRef = useRef(null);
+            const loadInFlightRef = useRef(null);
+            const mountedAtRef = useRef(Date.now());
             const [newTask, setNewTask] = useState({ 
                 title: '', 
                 priority: 'B', 
@@ -351,28 +363,60 @@
                 { value: '20:00', label: '8:00 PM' },
             ];
 
+            const persistBackup = (nextTasks) => {
+                try {
+                    localStorage.setItem('tasks_backup', JSON.stringify(nextTasks));
+                } catch (e) {
+                    console.error('Error writing tasks backup:', e);
+                }
+            };
+
+            const commitTasks = (nextTasks) => {
+                tasksRef.current = nextTasks;
+                setTasks(nextTasks);
+                persistBackup(nextTasks);
+            };
+
+            useEffect(() => { tasksRef.current = tasks; }, [tasks]);
+            useEffect(() => { selectedDateRef.current = selectedDate; }, [selectedDate]);
+            useEffect(() => { todayStrRef.current = todayStr; }, [todayStr]);
+
             // Load tasks from Supabase
             const loadTasks = useCallback(async () => {
-                setSyncStatus('syncing');
-                try {
-                    const { data, error } = await supabase
-                        .from('tasks')
-                        .select('*')
-                        .eq('user_id', user.id)
-                        .order('date', { ascending: true });
+                if (loadInFlightRef.current) return loadInFlightRef.current;
 
-                    if (error) throw error;
-                    
-                    setTasks(data || []);
-                    setSyncStatus('synced');
-                    // Backup to localStorage
-                    localStorage.setItem('tasks_backup', JSON.stringify(data || []));
-                } catch (error) {
-                    console.error('Error loading tasks:', error);
-                    setSyncStatus('offline');
-                    // Try localStorage backup
-                    const backup = localStorage.getItem('tasks_backup');
-                    if (backup) setTasks(JSON.parse(backup));
+                const run = (async () => {
+                    setSyncStatus('syncing');
+                    try {
+                        const { data, error } = await supabase
+                            .from('tasks')
+                            .select('*')
+                            .eq('user_id', user.id)
+                            .order('date', { ascending: true });
+
+                        if (error) throw error;
+
+                        const nextTasks = data || [];
+                        commitTasks(nextTasks);
+                        setSyncStatus('synced');
+                    } catch (error) {
+                        console.error('Error loading tasks:', error);
+                        setSyncStatus('offline');
+                        // Try localStorage backup
+                        const backup = localStorage.getItem('tasks_backup');
+                        if (backup) {
+                            const parsed = JSON.parse(backup);
+                            tasksRef.current = parsed;
+                            setTasks(parsed);
+                        }
+                    }
+                })();
+
+                loadInFlightRef.current = run;
+                try {
+                    await run;
+                } finally {
+                    if (loadInFlightRef.current === run) loadInFlightRef.current = null;
                 }
             }, [user.id]);
 
@@ -394,9 +438,11 @@
                         }
                     }
                     setSyncStatus('synced');
+                    return true;
                 } catch (error) {
                     console.error('Error saving task:', error);
                     setSyncStatus('offline');
+                    return false;
                 }
             };
 
@@ -412,11 +458,76 @@
 
                     if (error) throw error;
                     setSyncStatus('synced');
+                    return true;
                 } catch (error) {
                     console.error('Error deleting task:', error);
                     setSyncStatus('offline');
+                    return false;
                 }
             };
+
+            const subscribeRealtime = useCallback(() => {
+                const existing = channelRef.current;
+                const state = existing?.state;
+                if (existing && (state === 'joined' || state === 'joining')) {
+                    return;
+                }
+                if (existing) {
+                    supabase.removeChannel(existing);
+                    channelRef.current = null;
+                }
+
+                const channel = supabase
+                    .channel('tasks-changes')
+                    .on('postgres_changes',
+                        {
+                            event: '*',
+                            schema: 'public',
+                            table: 'tasks',
+                            filter: `user_id=eq.${user.id}`
+                        },
+                        (payload) => {
+                            console.log('Real-time update:', payload);
+                            loadTasks();
+                        }
+                    )
+                    .subscribe((status) => {
+                        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                            console.warn('Tasks realtime channel status:', status);
+                        }
+                    });
+
+                channelRef.current = channel;
+            }, [user.id, loadTasks]);
+
+            const rollTodayIfNeeded = () => {
+                const newToday = localDateString();
+                const previousToday = todayStrRef.current;
+                if (newToday === previousToday) return;
+                if (selectedDateRef.current === previousToday) {
+                    selectedDateRef.current = newToday;
+                    setSelectedDate(newToday);
+                }
+                todayStrRef.current = newToday;
+                setTodayStr(newToday);
+            };
+
+            const resumeSync = useCallback(() => {
+                rollTodayIfNeeded();
+                loadTasks();
+                subscribeRealtime();
+            }, [loadTasks, subscribeRealtime]);
+
+            const scheduleResumeSync = useCallback(() => {
+                if (document.visibilityState === 'hidden') return;
+                // Ignore the burst of focus/pageshow events that fire as the page first opens
+                if (Date.now() - mountedAtRef.current < 1500) return;
+                if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+                resumeTimerRef.current = setTimeout(() => {
+                    resumeTimerRef.current = null;
+                    resumeSync();
+                }, RESUME_DEBOUNCE_MS);
+            }, [resumeSync]);
 
             // Initial load
             useEffect(() => {
@@ -425,26 +536,41 @@
 
             // Set up real-time subscription
             useEffect(() => {
-                const channel = supabase
-                    .channel('tasks-changes')
-                    .on('postgres_changes', 
-                        { 
-                            event: '*', 
-                            schema: 'public', 
-                            table: 'tasks',
-                            filter: `user_id=eq.${user.id}`
-                        }, 
-                        (payload) => {
-                            console.log('Real-time update:', payload);
-                            loadTasks();
-                        }
-                    )
-                    .subscribe();
+                subscribeRealtime();
+                return () => {
+                    if (channelRef.current) {
+                        supabase.removeChannel(channelRef.current);
+                        channelRef.current = null;
+                    }
+                };
+            }, [subscribeRealtime]);
+
+            // Re-sync when the installed PWA resumes, the tab is focused, or the network returns
+            useEffect(() => {
+                const onVisibility = () => {
+                    if (document.visibilityState === 'visible') scheduleResumeSync();
+                };
+                const onPageShow = (event) => {
+                    // pageshow also fires on first load; skip that so we don't double-fetch
+                    if (!event.persisted && Date.now() - mountedAtRef.current < 1500) return;
+                    scheduleResumeSync();
+                };
+                const onFocus = () => scheduleResumeSync();
+                const onOnline = () => scheduleResumeSync();
+
+                document.addEventListener('visibilitychange', onVisibility);
+                window.addEventListener('pageshow', onPageShow);
+                window.addEventListener('focus', onFocus);
+                window.addEventListener('online', onOnline);
 
                 return () => {
-                    supabase.removeChannel(channel);
+                    document.removeEventListener('visibilitychange', onVisibility);
+                    window.removeEventListener('pageshow', onPageShow);
+                    window.removeEventListener('focus', onFocus);
+                    window.removeEventListener('online', onOnline);
+                    if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
                 };
-            }, [user.id, loadTasks]);
+            }, [scheduleResumeSync]);
 
             // Notification permission
             useEffect(() => {
@@ -485,7 +611,6 @@
                 }
             };
 
-            const todayStr = new Date().toLocaleDateString('en-CA');
             const isToday = selectedDate === todayStr;
 
             const getTasksForDate = (date) => {
@@ -532,10 +657,17 @@
                     date: selectedDate,
                     completed: false
                 };
-                
-                setTasks([...tasks, task]);
-                await saveTask(task);
-                
+
+                const previous = tasksRef.current;
+                commitTasks([...previous, task]);
+                const saved = await saveTask(task);
+                if (!saved) {
+                    commitTasks(previous);
+                    setSyncError('Could not save the new task. It was not added. Check your connection and try again.');
+                    return;
+                }
+
+                setSyncError('');
                 if (selectedDate === todayStr) {
                     scheduleNotification(task);
                 }
@@ -545,25 +677,39 @@
             };
 
             const toggleComplete = async (taskId) => {
-                const task = tasks.find(t => t.id === taskId);
+                const previous = tasksRef.current;
+                const task = previous.find(t => t.id === taskId);
                 if (!task) return;
 
                 const updatedTask = { ...task, completed: !task.completed };
-                setTasks(tasks.map(t => t.id === taskId ? updatedTask : t));
-                await saveTask(updatedTask);
-                
+                commitTasks(previous.map(t => t.id === taskId ? updatedTask : t));
+                const saved = await saveTask(updatedTask);
+                if (!saved) {
+                    commitTasks(previous);
+                    setSyncError('Could not update the task. The change was undone. Check your connection and try again.');
+                    return;
+                }
+
+                setSyncError('');
                 setShowActionModal(false);
                 setSelectedTask(null);
             };
 
             const forwardTask = async (taskId, newDate) => {
-                const task = tasks.find(t => t.id === taskId);
+                const previous = tasksRef.current;
+                const task = previous.find(t => t.id === taskId);
                 if (!task) return;
 
                 const updatedTask = { ...task, date: newDate, completed: false };
-                setTasks(tasks.map(t => t.id === taskId ? updatedTask : t));
-                await saveTask(updatedTask);
-                
+                commitTasks(previous.map(t => t.id === taskId ? updatedTask : t));
+                const saved = await saveTask(updatedTask);
+                if (!saved) {
+                    commitTasks(previous);
+                    setSyncError('Could not move the task. The change was undone. Check your connection and try again.');
+                    return;
+                }
+
+                setSyncError('');
                 setShowForwardModal(false);
                 setShowActionModal(false);
                 setSelectedTask(null);
@@ -571,17 +717,33 @@
 
             const setTaskTime = async (newTime) => {
                 if (!selectedTask) return;
+                const previous = tasksRef.current;
+                const previousSelected = selectedTask;
                 const updatedTask = { ...selectedTask, time: newTime };
-                setTasks(tasks.map(t => t.id === selectedTask.id ? updatedTask : t));
+                commitTasks(previous.map(t => t.id === selectedTask.id ? updatedTask : t));
                 setSelectedTask(updatedTask);
-                await saveTask(updatedTask);
+                const saved = await saveTask(updatedTask);
+                if (!saved) {
+                    commitTasks(previous);
+                    setSelectedTask(previousSelected);
+                    setSyncError('Could not update the task time. The change was undone. Check your connection and try again.');
+                    return;
+                }
+                setSyncError('');
                 setShowTimeModal(false);
             };
 
             const deleteTask = async (taskId) => {
-                setTasks(tasks.filter(t => t.id !== taskId));
-                await removeTask(taskId);
+                const previous = tasksRef.current;
+                commitTasks(previous.filter(t => t.id !== taskId));
+                const removed = await removeTask(taskId);
+                if (!removed) {
+                    commitTasks(previous);
+                    setSyncError('Could not delete the task. It was restored. Check your connection and try again.');
+                    return;
+                }
 
+                setSyncError('');
                 setShowActionModal(false);
                 setSelectedTask(null);
             };
@@ -622,9 +784,16 @@
 
             const saveNotes = async () => {
                 if (selectedTask) {
+                    const previous = tasksRef.current;
                     const updatedTask = { ...selectedTask, notes: noteText, images: taskImages.map(i => i.path) };
-                    setTasks(tasks.map(t => t.id === selectedTask.id ? updatedTask : t));
-                    await saveTask(updatedTask);
+                    commitTasks(previous.map(t => t.id === selectedTask.id ? updatedTask : t));
+                    const saved = await saveTask(updatedTask);
+                    if (!saved) {
+                        commitTasks(previous);
+                        setSyncError('Could not save notes. The change was undone. Check your connection and try again.');
+                        return;
+                    }
+                    setSyncError('');
                 }
                 setShowNotes(false);
                 setSelectedTask(null);
@@ -692,6 +861,14 @@
                             <h1 className="text-xl font-bold">📋 Tasks</h1>
                             <div className="flex items-center gap-2">
                                 <SyncIndicator />
+                                <button
+                                    onClick={() => { setSyncError(''); resumeSync(); }}
+                                    className="bg-blue-700 px-2 py-1 rounded-full text-sm"
+                                    title="Refresh tasks"
+                                    aria-label="Refresh tasks"
+                                >
+                                    ↻
+                                </button>
                                 {notificationPermission === 'granted' && (
                                     <span className="text-xs bg-green-500 px-2 py-1 rounded-full">🔔</span>
                                 )}
@@ -731,6 +908,13 @@
                             </button>
                         )}
                     </div>
+
+                    {syncError && (
+                        <div className="bg-red-50 border-b border-red-200 text-red-700 px-4 py-3 text-sm flex items-start justify-between gap-3">
+                            <span>{syncError}</span>
+                            <button onClick={() => setSyncError('')} className="font-bold leading-none" aria-label="Dismiss error">✕</button>
+                        </div>
+                    )}
 
                     {/* Legend */}
                     <div className="flex justify-center gap-4 py-2 bg-white border-b text-xs">

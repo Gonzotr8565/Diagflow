@@ -1,5 +1,5 @@
-// DiagFlow Tasks Service Worker v1.0
-const CACHE_NAME = 'diagflow-tasks-v1';
+// DiagFlow Tasks Service Worker v1.1
+const CACHE_NAME = 'diagflow-tasks-v2';
 const OFFLINE_URL = '/tasks';
 
 const PRECACHE_ASSETS = [
